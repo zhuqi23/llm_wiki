@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Runtime data
+data/*.db
+data/*.db-*
+data/uploads/*
+!data/uploads/.gitkeep
+data/wiki/*
+!data/wiki/.gitkeep
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Eval reports
+backend/eval/reports/*
+!backend/eval/reports/.gitkeep
