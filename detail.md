@@ -1,0 +1,617 @@
+
+我没有写任何代码或创建文件，只整理详细实现计划如下。你后续按阶段逐步实现即可。
+
+# 冲突感知增量知识库原型 — 详细实现计划
+
+## 0. 已确认的技术决策与本地环境
+
+### 0.1 架构拓扑
+```
+frontend (React + Vite + TS + Cytoscape.js, :5173)
+   │  HTTP / SSE，/api/** 代理到 :8080
+   ▼
+backend-java (Spring Boot + Spring AI, :8080)
+   - 统一网关、业务数据、任务队列、Agent harness、所有 LLM 调用
+   - Agent 工具执行时调用 Python 核心能力
+   ▼
+core-python (FastAPI, :8001，仅对内)
+   - score.py / strategy.py / graph.py / retrieval.py（无状态，不调 LLM）
+```
+
+### 0.2 本机环境实测（影响选型）
+- Java 17.0.12、Maven 3.9.16 可用；本地 Maven 仓库已有 **Spring Boot 4.1.2** 和 **Spring AI 2.0.1**（含 `spring-ai-starter-model-openai`、`ChatClient`、`@Tool` 注解），建议 `pom.xml` 直接使用这两个版本，避免重新下载大依赖。
+- `sqlite-jdbc` 本地未缓存，首次 `mvn test` 需联网下载（如无网络可退回使用本地已缓存的 H2 2.4.240，但需注意 H2 的 SQL 方言差异，优先 SQLite）。
+- Node 24.21.0 / npm 可用。
+- Python 3.14.7 位于 `D:\Software\Anaconda\conda\python.exe`（PATH 中的 `python` 是 WindowsApps 空壳，不可用）；已安装 pydantic、httpx，需要执行：
+  ```
+  D:\Software\Anaconda\conda\python.exe -m pip install fastapi uvicorn pyyaml pytest
+  ```
+- 原型全部放在 `prototype/` 子目录，**不修改现有 LLM Wiki 代码**。
+
+### 0.3 环境变量
+- Java：`LLM_BASE_URL`（OpenAI 兼容，如 DeepSeek/Qwen/Ollama 的 `/v1`）、`LLM_API_KEY`、`LLM_MODEL`、`PYTHON_CORE_URL`（默认 `http://localhost:8001`）、`DB_PATH`（默认 `data/llm-wiki.db`）。
+- 未配置 LLM 时服务仍可启动（只读接口、图谱可看），但 ingest 会以明确错误失败；单元测试全部用 stub。
+
+---
+
+## 1. 目录结构
+
+```
+prototype/
+  README.md
+  core-python/
+    requirements.txt
+    app/
+      __init__.py
+      main.py                 # FastAPI：/score /strategy /graph /retrieval/rank /health
+      models.py               # Pydantic 请求/响应模型（与 Java DTO 对齐）
+      textutil.py             # 分词、数值/日期/单位归一化、相似度
+      score.py                # 候选冲突检测与类型预判
+      strategy.py             # 规则引擎（读 policy/rules.yaml）
+      graph.py                # 双层图装配与红边端点规则
+      retrieval.py            # BM25 + 声明加权检索
+      policy/rules.yaml       # 规则与阈值配置
+    tests/
+      test_score.py test_strategy.py test_graph.py test_retrieval.py test_api.py
+    eval/
+      cases.json              # 评测场景数据集
+      run_eval.py             # 评测脚本
+      reports/                # 输出报告
+  backend-java/
+    pom.xml
+    src/main/resources/
+      application.yml
+      schema.sql
+      schema.md               # 注入 Agent 的页面规范与冲突处理协议
+    src/main/java/com/thesis/wiki/
+      WikiPrototypeApplication.java
+      config/AppProperties.java, LlmConfig.java
+      web/  SourceController, PageController, ConflictController, GraphController,
+            RunController, ChatController, GlobalExceptionHandler
+      service/ PythonCoreClient, PythonCoreDtos, SourceService, PageService,
+               GraphService, ConflictService, ConflictApplyService, IngestQueueService,
+               RunEventService, RagService
+      agent/ AgentHarnessService, ClaimExtractionService, ConflictJudge,
+             KnowledgeAgentTools, PolicyGate, WriteGuard, LlmService, SpringAiLlmService
+      repo/ SourceRepository, PageRepository, ClaimRepository, ConflictRepository,
+            RunRepository, PageLinkRepository, MetaRepository
+      model/ 各实体 record/类
+    src/test/java/com/thesis/wiki/
+      agent/PolicyGateTest, WriteGuardTest
+      service/IngestQueueTest, ConflictApplyServiceTest, GraphServiceTest
+      web/ControllerContractTest
+  frontend/
+    package.json vite.config.ts tsconfig.json index.html
+    src/main.tsx App.tsx api.ts types.ts styles.css
+        views/SourcesView.tsx GraphView.tsx PagesView.tsx ConflictsView.tsx ChatView.tsx
+        components/ConflictDrawer.tsx TracePanel.tsx Legend.tsx
+  data/
+    demo/01-product-spec-v1.md
+    demo/02-product-spec-v2-conflicts.md
+    demo/03-release-notes-complementary.md
+```
+
+---
+
+## 2. 数据模型（`schema.sql`，SQLite）
+
+ID 统一用带前缀的 UUID 字符串（`src_`、`pg_`、`clm_`、`cnf_`、`run_`），时间统一 ISO-8601 UTC 字符串。
+
+| 表 | 字段 |
+|---|---|
+| `meta` | `key PK, value`（存 `graph_version`，每次写入递增，用于图谱缓存失效） |
+| `sources` | `id PK, title, filename, content, authority INTEGER DEFAULT 2, effective_date TEXT NULL, content_hash, created_at` |
+| `pages` | `id PK, slug UNIQUE, title, page_type, content_md, created_at, updated_at, version INTEGER` |
+| `page_sources` | `page_id, source_id, PRIMARY KEY(page_id, source_id)`（派生素材来源，驱动 derived 边和 frontmatter `sources`） |
+| `page_links` | `page_id, target_slug, PRIMARY KEY(page_id, target_slug)`（解析自正文 `[[slug]]` 与 frontmatter `related`） |
+| `claims` | `id PK, page_id NULL, source_id, subject, predicate, value, qualifier_json, quote, confidence REAL, status TEXT, superseded_by NULL, created_at, updated_at` |
+| `conflicts` | `id PK, type, severity REAL, status TEXT, strategy TEXT NULL, existing_claim_id, incoming_claim_id, score_json, decision_json NULL, rationale NULL, created_at, resolved_at NULL` |
+| `conflict_events` | `id INTEGER PK AUTOINCREMENT, conflict_id, actor TEXT, action TEXT, detail_json, created_at` |
+| `agent_runs` | `id PK, source_id, status TEXT, error TEXT NULL, created_at, finished_at NULL` |
+| `agent_steps` | `id INTEGER PK AUTOINCREMENT, run_id, seq INTEGER, kind TEXT, name TEXT, payload_json, summary TEXT, created_at` |
+
+状态枚举：
+- `claims.status`：`pending | active | superseded | disputed | rejected`
+- `conflicts.status`：`open | auto_resolved | merged | disputed | human_pending | human_resolved | dismissed`
+- `agent_runs.status`：`queued | running | completed | failed | needs_review`
+- `conflicts.type`：`factual_contradiction | quantitative_conflict | temporal_supersession | definitional_conflict | scope_qualified_conflict | duplicate | complementary | uncertain`
+
+索引建议：`claims(source_id)`、`claims(page_id)`、`claims(status)`、`conflicts(status)`、`conflicts(existing_claim_id)`、`conflicts(incoming_claim_id)`、`agent_steps(run_id, seq)`。
+
+---
+
+## 3. 核心 JSON 契约（Java DTO ↔ Python Pydantic 对齐）
+
+### 3.1 Claim
+```json
+{
+  "id": "clm_xxx",
+  "pageId": "pg_xxx",
+  "sourceId": "src_xxx",
+  "subject": "attention",
+  "predicate": "mechanism",
+  "value": "softmax",
+  "qualifier": { "conditions": ["standard transformer"], "unit": null, "time": null },
+  "quote": "原文中支撑该声明的句子",
+  "confidence": 0.9,
+  "status": "active",
+  "supersededBy": null
+}
+```
+`qualifier.conditions` 为字符串数组；`time` 可为 `YYYY-MM-DD` 或年份；数值类声明把数字放在 `value`，单位放 `qualifier.unit`。
+
+### 3.2 Python FastAPI 接口（全部 POST JSON，无状态）
+
+**`POST /score`**
+请求：
+```json
+{
+  "incoming": [Claim...],
+  "existing": [Claim...],
+  "sources": { "src_a": {"id":"src_a","authority":2,"effectiveDate":"2026-01-01"}, "src_b": {...} },
+  "options": { "minScore": 0.35 }
+}
+```
+响应：
+```json
+{
+  "candidates": [{
+    "existingClaimId": "clm_old",
+    "incomingClaimId": "clm_new",
+    "suggestedType": "quantitative_conflict",
+    "severity": 0.72,
+    "score": 0.81,
+    "preclassified": true,
+    "features": {
+      "valueDisagreement": 0.5, "conditionOverlap": 1.0,
+      "temporalOrder": 1, "authorityGap": 0,
+      "corroborationA": 1, "corroborationB": 1,
+      "lexicalSimilarity": 0.64, "numericDiffRatio": 0.5,
+      "isNumeric": true, "negationConflict": false
+    },
+    "explanation": "同主体同谓词，数值 128 vs 64"
+  }]
+}
+```
+
+**`POST /strategy`**
+请求：
+```json
+{
+  "conflict": { "type": "quantitative_conflict", "severity": 0.72, "features": {...},
+                "existingValue": "64", "incomingValue": "128", "locked": false },
+  "context": {
+    "existingSource": { "authority": 2, "effectiveDate": "2026-01-01" },
+    "incomingSource": { "authority": 1, "effectiveDate": "2026-03-01" },
+    "corroborationA": 1, "corroborationB": 1,
+    "existingConfidence": 0.8, "incomingConfidence": 0.9
+  }
+}
+```
+响应：
+```json
+{
+  "strategy": "prefer_authoritative",
+  "autoApply": true,
+  "requiresHuman": false,
+  "matchedRuleIds": ["R-AUTH-01"],
+  "rationale": "新来源权威级别更高（1 vs 2）且取值互斥，采用高权威来源。",
+  "actions": [
+    { "op": "activate_incoming_claim" },
+    { "op": "supersede_existing_claim" },
+    { "op": "append_change_history" }
+  ]
+}
+```
+
+**`POST /graph`**（请求为 Java 组装的全量快照，响应见第 5 节）。
+
+**`POST /retrieval/rank`**
+请求：`{ "query": "...", "pages": [{id,slug,title,pageType,content,claims?}], "topK": 5 }`
+响应：`{ "results": [{ "pageId", "slug", "score", "matchedClaimIds": [], "snippet" }] }`
+
+**`GET /health`** → `{ "status": "ok" }`。
+
+---
+
+## 4. 冲突识别与策略引擎（Python 核心）
+
+### 4.1 分词与归一化（`textutil.py`）
+- 拉丁词：小写 + 正则 `[a-z0-9]+`；CJK：单字 + bigram（无需 jieba）；合并去重。
+- 数值：正则提取数字 + 常见单位（`%`、`ms`、`MB`、`GB`、`倍`、`x` 等）；支持万/k 换算；`1.2GB` 与 `1200MB` 归一化后视为等价。
+- 布尔与否定：识别 `not/never/no/不是/不支持/禁止` 等否定词；若双方极性相反且其余同构 → 事实矛盾信号。
+- 日期：解析 `YYYY-MM-DD`、`YYYY-MM`、`YYYY 年`、`YYYY年MM月`。
+- `subject` 归一化：小写、去空白/连字符差异；`predicate` 归一化：小写、下划线统一。
+
+### 4.2 候选配对与类型判定（`score.py`）
+1. **候选生成**：`incoming` 与 `existing(status=active|disputed)` 两两配对，条件为：
+   - `normalize(subject)` 相同或 lexical 相似度 ≥ 0.8（别名容错），且
+   - `normalize(predicate)` 相同或同义（在可配置同义词表 `policy/rules.yaml` 的 `predicateSynonyms`）。
+2. **跳过**：同源（`sourceId` 相同）不判冲突。
+3. **特征计算**（每个特征 0..1 或布尔）：
+   - `valueDisagreement`：数值型用 `|a-b| / max(|a|,|b|)`；非数值用 `1 - lexicalSimilarity(valueA, valueB)`；含否定极性变化直接置 1。
+   - `conditionOverlap`：两侧 conditions 集合为空或交集非空 → 1；都有且无交集 → 0。
+   - `lexicalSimilarity`：两 value 的 token Jaccard。
+   - `numericDiffRatio`、`isNumeric`、`negationConflict`。
+   - `temporalOrder`：`incomingDate` 相对 `existingDate`：1 更新、-1 更旧、0 未知/相同。
+   - `authorityGap = existingAuthority - incomingAuthority`（正数表示旧来源更权威）。
+   - `corroborationA/B`：与各自动作值等价的独立来源数（按 `sourceId` 去重，至少含自身 1）。
+4. **分类判定顺序**（先给出 `suggestedType` 与 `preclassified`）：
+   - **duplicate**：数值等价或 value 完全相同或 `lexicalSimilarity ≥ 0.92` → `duplicate`，`preclassified=true`。
+   - **scope_qualified_conflict**：`valueDisagreement > 0.5` 且 `conditionOverlap == 0` 且两侧都有显式 conditions → `scope_qualified_conflict`，`preclassified=true`。
+   - **complementary**：同主体但 predicate 不同，或值差异小且不含互斥（`valueDisagreement < 0.35` 且无否定冲突）→ `complementary`，`preclassified=true`（不生成冲突记录，只返回候选供 Agent 合并信息）。
+   - **temporal_supersession**：`temporalOrder == 1` 且满足以下之一：predicate 属状态/版本/价格/负责人等可时效键（规则配置 `temporalPredicates`），或新旧值包含版本号/日期/“已改为/已上线/已废弃/now/renamed”等时效标记 → `temporal_supersession`，`preclassified=true`。
+   - **quantitative_conflict**：`isNumeric=true` 且 `numericDiffRatio > 0.05` 且 `conditionOverlap == 1` → `quantitative_conflict`。
+   - **factual_contradiction**：`valueDisagreement > 0.6` 且 `conditionOverlap == 1` 且（`negationConflict` 或非数值类别不同）→ `factual_contradiction`。
+   - **definitional_conflict**：predicate 属于 `definitionPredicates`（`definition/定义/类别/category/type`）且值不同 → `definitional_conflict`。
+   - 其他边界情况（如 0.35 < `valueDisagreement` ≤ 0.6、条件部分重叠、日期未知且值差异中等）→ `suggestedType="uncertain"`, `preclassified=false`，交给 Java `ConflictJudge`（LLM）在 5 个冲突类型 + duplicate/complementary/uncertain 中裁决。
+5. **score 与 severity**：
+   - `score = 0.35*valueDisagreement + 0.15*lexicalSimilarity(others)`… 建议明确公式：
+     `score = 0.30 + 0.30*valueDisagreement + 0.20*conditionOverlap + 0.10*subjectMatch + 0.10*wordOverlap`
+     （无冲突候选 score < 0.35 过滤）。
+   - `severity = clamp01(0.45*valueDisagreement + 0.20*sqrt(max(authorityA,authorityB)权重差反向) + 0.20*(1 - confidence?) + 0.15*conditionOverlap)`，具体：
+     `severity = 0.5*valueDisagreement + 0.2*conditionOverlap + 0.15*(1 - min(incoming.confidence, existing.confidence)) + 0.15*(isNumeric ? min(1, numericDiffRatio) : negationConflict ? 1 : 0.5)`。
+   - 阈值全部写入 `rules.yaml`，便于论文做敏感性分析。
+
+### 4.3 策略规则表（`strategy.py` + `policy/rules.yaml`）
+
+`rules.yaml` 结构：`thresholds`（`highSeverity: 0.8`、`lowConfidence: 0.5`、`corroborationMin: 2`、`authorityGapMin: 1`）、`temporalPredicates`、`definitionPredicates`、`predicateSynonyms`、`lockedPredicates`、`rules`（id、strategy、priority、when 条件描述/结构化）。
+
+评估顺序（从高到低，命中即返回）：
+
+| 顺序 | 规则 ID | 条件 | 策略 | 自动 | 冲突状态 |
+|---|---|---|---|---|---|
+| 1 | R-HUMAN-01 | type=`uncertain`；或 severity ≥ 0.8 且双方 authority 都是 1；或 predicate 在 locked 字段且互斥 | `escalate_human` | 否 | `human_pending` |
+| 2 | R-TEMP-01 | type=`temporal_supersession` 且 incoming 日期 > existing 日期 | `prefer_newer` | 是 | `auto_resolved` |
+| 3 | R-AUTH-01 | 任一冲突类且 `|authorityA - authorityB| >= 1` 且取值互斥 | `prefer_authoritative` | 是 | `auto_resolved` |
+| 4 | R-CORR-01 | type ∈ {factual, quantitative} 且一方 corroboration ≥ 2 且另一方 = 1 | `corroboration_majority` | 是 | `auto_resolved` |
+| 5 | R-QUAL-01 | type ∈ {scope_qualified_conflict, complementary} 且 conditionOverlap == 0 或互补 | `qualified_merge` | 是 | `merged` |
+| 6 | R-DUP-01 | type=`duplicate` | `dedupe` | 是 | `merged`（合并后可不建冲突记录） |
+| 7 | R-DISP-01 | 以上均不满足（同权威、日期未知/相同、印证持平、非高危） | `keep_both_disputed` | 是 | `disputed` |
+
+补充规则约定：
+- R-TEMP-01 要求日期均已知且新 > 旧；若日期相同/未知则落回后续规则。
+- R-AUTH-01 优先看低权威方向：若新来源更权威 → 采纳 incoming；若旧来源更权威 → 拒绝 incoming（置 `rejected`）。决策中返回 `actions` 明确 op。
+- R-DISP-01 不做对错判断，只并列呈现双方（仍保留红边）。
+- `actions` 操作集合（Java `ConflictApplyService` 按 op 执行）：
+  - `activate_incoming_claim` / `reject_incoming_claim` / `supersede_existing_claim` / `supersede_incoming_claim`
+  - `mark_existing_disputed` / `mark_incoming_disputed`
+  - `merge_claims_qualified`（以 qualifier 合并到页面描述）
+  - `dedupe_merge`（合并 sources/证据，去重）
+  - `append_change_history`（被取代时写托管小节）
+  - `append_contested_section`（争议共存时写托管小节）
+- 返回结构固定包含 `strategy, autoApply, requiresHuman, matchedRuleIds, rationale, actions`。
+- 人工复核接口 `POST /api/conflicts/{id}/resolve` 允许的 strategy 白名单：`prefer_authoritative`、`prefer_newer`、`keep_both_disputed`、`qualified_merge`；执行后冲突状态 `human_resolved`（或 `disputed`/`merged`），审计 actor=`human`。
+
+---
+
+## 5. 双层图谱模型（`graph.py`）
+
+### 5.1 输入快照（Java 传入）
+`{ sources, pages, pageSources[{pageId,sourceId}], pageLinks[{pageId,targetSlug}], claims[{id,pageId,sourceId,status}], conflicts[{id,type,status,strategy,severity,existingClaimId,incomingClaimId}] }`
+
+### 5.2 输出
+```json
+{
+  "version": "<Java 传入>",
+  "nodes": [
+    { "id": "source:src_1", "kind": "source", "label": "产品技术规范 v1", "authority": 2, "effectiveDate": "2026-01-01" },
+    { "id": "page:attention", "kind": "page", "label": "Attention", "pageType": "concept", "slug": "attention" }
+  ],
+  "edges": [
+    { "id": "derived:src_1->page:attention", "kind": "derived", "source": "source:src_1", "target": "page:attention", "style": { "color": "#94a3b8", "dashed": true, "arrow": true, "width": 1 } },
+    { "id": "related:page:a->page:b", "kind": "related", "source": "page:a", "target": "page:b", "style": { "color": "#cbd5e1", "width": 1, "arrow": false } },
+    { "id": "conflict:cnf_1", "kind": "conflict", "source": "source:src_2", "target": "page:attention",
+      "conflictId": "cnf_1", "conflictType": "quantitative_conflict", "status": "disputed",
+      "style": { "color": "#dc2626", "width": 3, "dashed": false, "arrow": false } }
+  ],
+  "stats": { "sourceCount": 1, "pageCount": 2, "conflictCount": 1, "openConflictCount": 1 }
+}
+```
+
+### 5.3 冲突边端点规则（集中实现 + 单测）
+- 取 `existingClaim` 的 `pageId`（必在页上，否则用 `existingSource->page` 兜底）和 `incomingClaim` 的 `pageId`：
+  - 若 incoming claim 已落页且 `incoming.pageId != existing.pageId` → 边为 `page:<existingPageSlug> ↔ page:<incomingPageSlug>`；
+  - 否则 → 边为 `source:<incoming.sourceId> ↔ page:<existingPageSlug>`（典型同页增量更新场景：新文档与旧知识页冲突）。
+- 冲突边颜色固定红色 `#dc2626`；状态样式：
+  - `open | human_pending | disputed`：实线，width 3；
+  - `auto_resolved | merged | human_resolved | dismissed`：红色虚线，width 2。
+- `derived` 边来自 `pageSources`；`related` 边来自 `pageLinks`（按 slug 解析为 page 节点，去重无向，忽略不存在目标和自环）。
+- 表排序稳定（按 id），保证前端 diff 与缓存可复现。
+
+---
+
+## 6. Java 后端详细设计
+
+### 6.1 `pom.xml` 与配置
+- parent `org.springframework.boot:spring-boot-starter-parent:4.1.2`；`java.version=17`。
+- 依赖：`spring-boot-starter-web`、`spring-boot-starter-jdbc`、`org.springframework.ai:spring-ai-starter-model-openai`（由 `spring-ai-bom:2.0.1` 管版本）、`org.xerial:sqlite-jdbc`（版本如 `3.46.1.0`，网上下载；离线可换 H2 并调整方言）、`spring-boot-starter-test`。
+- `application.yml`：
+  - `spring.datasource.url: jdbc:sqlite:${DB_PATH:../data/llm-wiki.db}`、driver `org.sqlite.JDBC`、`spring.sql.init.mode: always` + `schema.sql`（全部 `CREATE TABLE IF NOT EXISTS`）。
+  - `spring.ai.openai.base-url: ${LLM_BASE_URL:https://api.openai.com}`、`api-key: ${LLM_API_KEY:dummy}`、`chat.options.model: ${LLM_MODEL:gpt-4o-mini}`。
+  - `app.python-core.base-url: ${PYTHON_CORE_URL:http://localhost:8001}`、`app.llm.max-agent-turns: 12`、`app.cors.allowed-origins: http://localhost:5173`。
+- SQLite 并发：JdbcTemplate + 单写队列；开启 `PRAGMA journal_mode=WAL`（初始化脚本执行）；连接池用 HikariCP 默认即可（SQLite 写串行）。
+
+### 6.2 LLM 抽象（方便测试）
+- 接口 `LlmService`：
+  - `String chat(String system, String user)`（用于 Claim 提取、ConflictJudge、RAG 回答）
+  - `String chatWithTools(String system, String user, Object toolsBean)`（委托 Spring AI `ChatClient.Builder.build().prompt().system(system).user(user).tools(toolsBean).call().content()`）
+  - `boolean isAvailable()`（根据配置判断是否真实可用）
+- `SpringAiLlmService` 实现，注入 `ChatClient.Builder`；所有调用 try/catch 转成明确 `LlmException`。
+- 测试用 `@TestConfiguration` 提供 stub `LlmService`，避免真实网络；真实运行时未配置 key 也能启动。
+
+### 6.3 仓储层
+- 每个表一个 `JdbcTemplate` 仓储类，提供常用方法：
+  - `SourceRepository`: insert/get/list/delete?（首版不含删除）、`existsHash`。
+  - `PageRepository`: upsert（乐观 version+1）、findBySlug/findById/list、`updateContent`、`delete`。
+  - `PageLinkRepository`: `replaceLinks(pageId, List<String>)`、`listAll`。
+  - `ClaimRepository`: insertBatch/listBySource/listByPage/listActive/listByIds/updateStatus(id,status,supersededBy)。
+  - `ConflictRepository`: insert/get/list/listByStatus/listOpenByPage/updateResolution/addEvent/listEvents。
+  - `RunRepository`: createRun/updateStatus/get/list、appendStep(runId,seq,kind,name,payload,summary)、listSteps。
+  - `MetaRepository`: `bumpGraphVersion()`（原子 `value = value + 1`）、`getGraphVersion()`。
+- JSON 字段用 Jackson `ObjectMapper` 序列化字符串。
+
+### 6.4 REST API（统一前缀 `/api`，返回 JSON；错误用 `{code,message}` + 合适 HTTP 状态）
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /api/sources` | body `{title, filename, content, authority?, effectiveDate?}`；保存后**自动创建 queued run 并入队**；返回 `{source, runId}` |
+| `GET /api/sources` / `GET /api/sources/{id}` | 列表/详情 |
+| `GET /api/runs` / `GET /api/runs/{id}` | 运行列表/详情+steps |
+| `GET /api/runs/{id}/events` | SSE 流（`text/event-stream`）；先补发已落库事件再推送实时事件；结束时发 `run_completed` 或 `run_failed` 后关闭 |
+| `GET /api/pages` / `GET /api/pages/{slug}` | 知识页列表/详情（含 claims、关联冲突摘要、sources） |
+| `GET /api/conflicts?status=` / `GET /api/conflicts/{id}` | 冲突列表/详情（含双方 claim、来源、事件时间线、decision） |
+| `POST /api/conflicts/{id}/resolve` | body `{strategy, note?}`；PolicyGate 白名单校验 → 执行 → 审计 → 图谱失效 → 返回更新后的冲突 |
+| `GET /api/graph` | 调 Python `/graph`（按 graph_version 缓存），返回节点/边/统计 |
+| `POST /api/chat` | body `{question, mode?: "wiki"\|"raw"}`；RAG 回答（见第 8 节） |
+| `GET /api/health` | 检查 DB、Python core 可达性、LLM 是否配置 |
+
+错误码约定：400 参数/守卫拒绝、404 不存在、409 状态冲突（如策略不允许）、502 下游（Python/LLM）失败。
+
+### 6.5 队列与调度（`IngestQueueService`）
+- 单线程 `ExecutorService`（保证提交串行）；`enqueue(sourceId)` 创建 `agent_runs(status=queued)` 并提交。
+- `processNext`：置 `running` → 调 `AgentHarnessService.run(runId, sourceId)` → 成功置 `completed`（若存在 `human_pending` 冲突则置 `needs_review`）→ 异常置 `failed` 并记录 `error`。
+- 持久化与恢复：`@EventListener(ApplicationReadyEvent)` 启动时把遗留 `running` 改为 `failed`（或重试一次）、把 `queued` 重新入队。
+- 重试：首版不做自动重试（API 可重新入队 `/api/sources/{id}/ingest` 可选）；但保留错误信息。
+- run 完成后 `bumpGraphVersion()` 并广播 SSE `graph_updated`。
+
+### 6.6 Claim 提取（`ClaimExtractionService`）
+- 输入：新 source 全文 + 现有知识页标题/声明摘要（可选，帮助对齐命名）。
+- Prompt 要求只输出 JSON 数组，每个元素 `{subject, predicate, value, qualifier:{conditions:[],unit:null,time:null}, quote, confidence}`；**quote 必须是原文连续子串**。
+- 校验：解析失败重试 1 次（附错误信息）；quote 不在原文中的声明丢弃（或截断匹配）；`subject/predicate` 必填、`confidence` 夹到 0..1。
+- 保存为 `claims(status=pending)`；步骤事件 `claims_extracted`（含数量与声明列表摘要）。
+- 补充：若 LLM 返回空数组，可降级为简单启发式（按 Markdown 列表/句子切分生成少量声明）并标记 `extractionMode=heuristic`，保证 demo 可运行（可选实现）。
+
+### 6.7 Agent 工具循环（`AgentHarnessService` + `KnowledgeAgentTools`）
+- 运行上下文对象 `RunContext{runId, sourceId, source, llm}` 每次运行新建 `KnowledgeAgentTools` 实例（状态绑定 run）。
+- 系统提示 = `schema.md` 内容（页面类型/命名/frontmatter 规则/冲突处理流程/工具使用规范/禁止事项） + `rules.yaml` 规则摘要（规则 ID 与策略表文本）；用户提示 = 新文档正文 + 已提取的声明 ID 列表 + 引导步骤（先 checkConflicts，再按策略消解，再写页，最后总结）。
+- 工具清单（Spring AI `@Tool(name=..., description=...)`）：
+
+| 工具 | 参数 | 行为 | 约束/守卫 |
+|---|---|---|---|
+| `searchWiki` | `query: String` | 调 Python `/retrieval/rank`（或 DB LIKE 兜底）返回页面摘要列表（slug/title/score） | 只读 |
+| `readWikiPage` | `slug: String` | 返回页面正文与 claims | 只读 |
+| `readSource` | `sourceId: String`（默认当前） | 返回源文档全文 | 只读 |
+| `checkConflicts` | `claimIds: List<String>` | 取这些 pending 声明与全部 active/disputed 声明 → Python `/score` → 过滤非冲突（duplicate/complementary 也返回但不建冲突记录）→ `preclassified=false` 的候选交 `ConflictJudge` 裁决 → 持久化 conflicts(status=open) + 事件 | 幂等：同一对 claim 不重复建冲突 |
+| `getStrategy` | `conflictId: String` | 调 Python `/strategy`，缓存到冲突 `decision_json`，记事件 `strategy_selected` | 只读决策 |
+| `applyConflictResolution` | `conflictId, strategy?, rationale?` | 调 `PolicyGate`：核对 `/strategy` 结果；若 `autoApply=false` 返回“已转人工，不允许自动应用”并置 `human_pending`；若传入 strategy 不在允许集合拒绝；通过后 `ConflictApplyService` 执行 actions 更新 claim/冲突/审计 | 写守卫 |
+| `writeWikiPage` | `slug, title, pageType, content, claimIds, resolvedConflictIds` | 经 `WriteGuard` 校验后保存页面、关联 sources（来自 claimIds 与 resolvedConflictIds）、托管小节、page_links、事件 `page_written` | 写守卫 |
+
+- `KnowledgeAgentTools` 每个工具返回 JSON 字符串（成功 `{ok:true,...}`；被守卫拒绝 `{ok:false,error:"...", requiredConflicts:[...]}`），作为 observation 回到模型继续修复，避免抛异常中断 Spring AI 工具循环（工具内部捕获校验异常并返回结构化错误）。
+- 超轮次/结束：Spring AI `ChatClient` 默认内部工具循环；若模型最终输出自然语言总结则结束；整体 run 设超时（如 180s）；捕获异常写 run failed。
+- 结束兜底（harness 确定性逻辑，不依赖 LLM）：
+  1. 若本次 source 尚无 `source_summary` 页（slug `source-<sourceId后8位>` 或从标题生成），用模板生成一页（含标题、来源、要点列表来自 claims，托管小节）。
+  2. 若存在仍 `pending` 的声明：全部标记 `rejected` 或提示（正常流程应已在写页中落为 active/disputed/superseded）。
+  3. 重生成 `index` 页（列出所有页 slug/title 链接）与事件 `run_completed`。
+  4. 图版本 +1，广播 `graph_updated`。
+
+### 6.8 PolicyGate 与 WriteGuard（harness 中间件，重点）
+
+**PolicyGate**
+- `evaluate(conflict, context)`：优先读已有 `decision_json`，否则调 Python `/strategy` 并持久化。
+- 允许的自动策略集合由 decision 给出；Agent 只能选择 `decision.strategy`（或规则允许的等效策略，如 `keep_both_disputed` 在非高危时可被接受？首版严格：只允许 decision.strategy）。
+- 校验：`requiresHuman=true` 时任何自动工具调用都失败并返回 `{ok:false, status:"human_pending"}`；同时确保冲突置 `human_pending`、记 `human_review_required` 事件。
+- 人工 resolve 入口同样调用 `PolicyGate.validateHumanStrategy`（白名单策略），执行 apply（actor=human，status=`human_resolved` 或按策略落 `disputed`/`merged`）。
+
+**WriteGuard**
+- 输入写页操作 → 检查：
+  1. `slug` 合法（`[a-z0-9\u4e00-\u9fa5-]+`，不含路径分隔符），`pageType` 合法。
+  2. 引用的 `claimIds` 必须存在且属于当前 source（避免 Agent 伪造/挪用旧声明）。
+  3. 若页面关联了存在未决冲突的旧 claim（`open / human_pending / disputed`）：
+     - 冲突为 `human_pending`：必须在 `resolvedConflictIds` 中且已解决才能改写相关页；否则拒绝，返回待处理冲突列表。
+     - 冲突为 `disputed`（已按 R-DISP-01 处理、允许共存）：允许写页，但托管争议小节由系统强制附加。
+     - 冲突为 `open`（尚未 `getStrategy/apply`）：拒绝，要求先处理冲突。
+  4. 正文不允许出现托管区块标记（Java 会先剥离再重新生成，防止 Agent 伪造/删除）。
+- 通过后：`ConflictApplyService.markClaimsActive(claimIds, pageId)`、upsert 页面、`PageService.rebuildManagedSections(pageId)`、更新 `page_sources` 与 `page_links`、写审计步骤；返回新版本号。
+
+### 6.9 托管小节格式（`PageService`）
+- 页面正文保存为“Agent 正文 + 系统托管区块”：
+  ```
+  <!-- llm-wiki:managed:start -->
+  ## 争议与冲突（Contested Claims）
+
+  | 议题 | 观点 A | 观点 B | 冲突类型 | 状态 | 规则 |
+  |---|---|---|---|---|---|
+  | ... | 值（来源标题，日期） | 值（来源标题，日期） | ... | disputed / human_pending | R-DISP-01 |
+
+  ## 变更历史
+
+  - 2026-03-01：`predicate` 由旧值（来源）更新为新值（来源），策略 prefer_authoritative（R-AUTH-01）。
+  <!-- llm-wiki:managed:end -->
+  ```
+- 每次写页/冲突状态变化均由 Java 从 DB 重新渲染该区块（纯确定性，可单测）；仅当页面涉及冲突/历史时输出对应小节。
+- frontmatter 由 Java 统一生成（`title/type/sources/updated/created`），Agent 只需提供正文；降低格式出错率（参考原项目清洗思路）。
+
+### 6.10 SSE 与执行迹（`RunEventService`）
+- 内存按 runId 维护 `SseEmitter` 列表 + 从 `agent_steps` 读取历史；事件类型：
+  `run_started, step_started, claims_extracted, conflict_detected, strategy_selected, conflict_applied, human_review_required, page_written, graph_updated, run_completed, run_failed`
+- 统一 payload：`{runId, seq, event, data, timestamp}`；每条也落库 `agent_steps`，`GET /api/runs/{id}` 返回完整 steps 供刷新恢复。
+- 注意 Spring Boot 4 / Spring MVC `SseEmitter` 超时设 0 或 10 分钟；Vite 代理 SSE 需 `proxy: {'/api': {target:'http://localhost:8080', changeOrigin:true}}`（Vite 原生支持 SSE 透传）。
+
+### 6.11 RAG（`RagService`）
+- 请求进入 → 拉取全部 pages 与 active/disputed claims、活跃冲突、sources 摘要。
+- `wiki` 模式：调 Python `/retrieval/rank` topK=5 → 构造 system prompt：
+  - 只能依据给定知识页回答；
+  - 引用格式 `[page:slug]`；
+  - 若上下文含 `disputed/human_pending` 冲突，**必须并列陈述冲突双方及各自来源，不得单方断言**，并输出 `[conflict:type]` 标记；证据不足时明确说明。
+  - user prompt：问题 + 选中页面正文（tail 截断）+ 冲突提示块。
+- `raw` 模式（对比实验）：把与 query 最相关的 sources 片段（简单按段落关键词命中取 top 片段）直接给 LLM，不经过知识页与冲突标注。
+- 响应：`{answer, mode, citations:[{slug,title,sources}], conflicts:[冲突摘要]}`；`conflicts` 由 Java 根据检索命中页面关联的未消解冲突直接填充（不依赖 LLM 输出），前端渲染红色警告条。可选轻量校验：若 conflicts 非空且 answer 中未同时出现冲突双方的 value，给回答附加系统提示 `conflictWarning` 字段（评测用）。
+
+---
+
+## 7. 前端实现计划
+
+### 7.1 页面与交互
+- `App.tsx`：顶部导航标签 `Sources | Graph | Pages | Conflicts | Chat`，保留当前选中实体状态（如 `selectedConflictId` 供 Graph→Drawer、Conflicts→Page 跳转）。
+- **SourcesView**：
+  - 表单：标题、文件名、authority 下拉（1 权威 / 2 一般 / 3 非正式）、effectiveDate、内容 textarea（可粘贴或读取本地 `.md` 文件，通过 `<input type="file">` + FileReader）；提交 `POST /api/sources`。
+  - 列表显示 source 与关联 run 状态；点击 run 打开右侧 `TracePanel`，通过 `EventSource('/api/runs/{id}/events')` 实时追加步骤，重连时先用 `GET /api/runs/{id}` 加载历史 steps。
+- **GraphView**（核心）：
+  - Cytoscape 容器 + `elements` 来自 `GET /api/graph`（转换 nodes/edges 为 Cytoscape data 结构）。
+  - 样式表（selectors）：
+    - `node[kind="source"]`：矩形/菱形，蓝灰色 `#475569`，label 显示标题；
+    - `node[kind="page"]`：圆形/圆角矩形，按 pageType 着色（entity `#6366f1`、concept `#0ea5e9`、topic `#10b981`、source_summary `#94a3b8`、index `#cbd5e1`）；
+    - `edge[kind="derived"]`：灰色虚线带箭头；
+    - `edge[kind="related"]`：浅灰细线；
+    - `edge[kind="conflict"]`：**红色 `#dc2626`**，width 3；加 class `resolved`（status 为 auto_resolved/merged/human_resolved/dismissed）时虚线、opacity 0.75；`open/human_pending/disputed` 实线；`selected` 加粗外发光。
+  - 布局：`cose`（固定 `animate:false`，层级/节点多时可用 `cose-bilkent` 或预设坐标）；拖拽后保存位置。
+  - 工具栏/图例：只看冲突（隐藏非冲突边及相关孤立节点）、隐藏已消解冲突、按状态筛选；统计徽标（节点/边/未决冲突数）。
+  - 事件：`cy.on('tap','edge[kind="conflict"]')` → 打开 `ConflictDrawer`（fetch `/api/conflicts/{id}` 获取 claim/来源/决策/时间线）；节点 tap → 切到 PagesView 并打开该页。
+  - 自动刷新：订阅全局 SSE（可在 GraphView 打开时轮询 `/api/graph` 或使用后端 `graph_updated` 事件广播端点 `GET /api/events`；简化方案：操作后重新 fetch + 页面可见时每 3s 轻量比较 `version`）。
+- **PagesView**：左侧页面列表（type 筛选）；右侧 Markdown 渲染（可用 `react-markdown`，或简单手写渲染；至少支持标题/列表/表格/段落）；顶部显示来源、claims 表格与关联冲突标签；托管小节高亮边框。
+- **ConflictsView**：冲突表格（类型、严重度、状态、策略、双方值、时间）；筛选；点击展开详情（复用 `ConflictDrawer` 主体组件）；`human_pending`/`disputed` 行提供人工裁决按钮（选择 strategy + note → POST resolve）。
+- **ChatView**：输入问题、模式切换（知识页 RAG / 仅原始文档对照）；展示 answer、引用页面 chips、若 `conflicts` 非空显示红色冲突警告卡片（列出冲突类型/双方/状态/跳转链接）；保留会话列表（本地 state）。
+- `api.ts`：封装 `fetch` 与类型定义；`types.ts` 与后端 JSON 字段严格一致（camelCase）。
+
+### 7.2 CSS
+- 简洁手写 CSS（浅色主题，`styles.css`），三栏/两栏布局；冲突红 `#dc2626` 统一色值。
+
+---
+
+## 8. 评测与演示
+
+### 8.1 演示文档（`prototype/data/demo/`）
+- `01-product-spec-v1.md`：产品技术规范 v1（含数值如“最大并发 1000”“超时 30s”“存储引擎为 SQLite”“缓存有效期 24h”“负责人 张三”等约 8-10 条声明）。
+- `02-product-spec-v2-conflicts.md`：v2 文档，覆盖：数值变更（并发 2000→quantitative，新日期→temporal）、事实矛盾（存储引擎改为另一说法且日期未知/同权威→disputed 或权威覆盖）、定义冲突、条件限定冲突（“高负载场景下超时为 60s”）、高权威冲突触发 human、以及不确定表述。
+- `03-release-notes-complementary.md`：互补/重复信息（测试 duplicate/complementary 与去重）。
+- README 说明预期结果表：每条新增声明 → 期望冲突类型/规则/状态/红边位置，方便答辩演示与手工验收。
+
+### 8.2 `eval/cases.json` 与 `run_eval.py`
+- `cases.json` 结构：数组，每项：
+  ```json
+  {
+    "id": "quant-01",
+    "description": "同权威同条件数值冲突 -> disputed",
+    "sources": { "s1": {"authority":2,"effectiveDate":"2026-01-01"}, "s2": {...} },
+    "existingClaims": [Claim...], "existingPages": [...],
+    "incomingClaims": [Claim...],
+    "expected": { "relations": [{"pair":["clm_e1","clm_i1"], "type":"quantitative_conflict", "strategy":"keep_both_disputed", "status":"disputed"}] }
+  }
+  ```
+  覆盖：每类冲突至少 3 例（含非冲突 duplicate/complementary 5 例、uncertain→human 2 例、规则边界：权威差 0/1/2、日期新旧/相等/未知、印证 1v2/2v2、条件重叠/不重叠、数值单位换算等价）。
+- `run_eval.py`：
+  - 模式 1 `--core-only`：直接 import `score/strategy`，对每个 case 运行 `score()` + `strategy()`（跳过 LLM 裁决，`preclassified=false` 按 ground truth 类型/uncertain 处理），计算指标，适合 Python 单测式快速回归。
+  - 模式 2 `--api http://localhost:8080`：通过后端真实流水线跑场景（需要 LLM；适合论文最终实验）。
+  - 指标：冲突对识别 P/R/F1；类型准确率（在识别的冲突对上）；策略准确率；自动消解率（auto/resolved 中非 human_pending 占比）；人工升级精确率；未知/uncertain 处理正确率；输出 `reports/report.json` + 控制台 Markdown 表格。
+- RAG 对比实验：`--questions` 提供 10 条问题（含冲突问题如“系统最大并发是多少？存储引擎是什么？”），对比 `mode=wiki` 与 `mode=raw` 的回答是否呈现冲突双方/引用来源/给出错误单方断言；人工或规则关键词检查，报告导出。
+
+### 8.3 各阶段测试清单
+- Python pytest（`tests/`）：
+  - `test_score.py`：分词（中英混合）、数值单位等价、候选配对、各类型分类分支、severity/score 边界、过滤阈值。
+  - `test_strategy.py`：7 条规则逐条命中、优先级覆盖（HUMAN 压倒其他；TEMP 先于 AUTH）、action 列表与 autoApply 正确、rules.yaml 可加载。
+  - `test_graph.py`：节点生成、derived/related 去重、冲突边端点两种分支、红边样式与 resolved 虚线、统计数值。
+  - `test_retrieval.py`：BM25 排序、CJK bigram 命中、声明加权重排、空查询/空库。
+  - `test_api.py`：FastAPI TestClient 各端点 200 与字段契约。
+- Java JUnit：
+  - `PolicyGateTest`：越权 strategy 拒绝、requiresHuman 强制 human_pending、合法 auto 策略放行、人工白名单校验。
+  - `WriteGuardTest`：未处理 open 冲突拒绝写页并返回冲突列表、human_pending 未 resolve 拒绝、disputed 允许但托管小节保留、篡改/删除托管标记被重建、非法 slug/外来 claimId 拒绝。
+  - `ConflictApplyServiceTest`：各 action op 对 claim/conflict 状态与事件影响、幂等重复 apply。
+  - `IngestQueueTest`：单线程串行、失败状态、启动恢复 queued。
+  - `GraphServiceTest`：version 缓存命中/失效。
+  - `ControllerContractTest`（MockMvc + stub 依赖）：Sources/Pages/Conflicts/Graph/Chat 路由与错误码。
+  - `AgentHarnessTest`：stub `LlmService` 模拟模型直接返回总结、或按顺序调用工具对象（直接调用 `KnowledgeAgentTools` 方法验证 checkConflicts→getStrategy→apply→writeWikiPage 链路与最终页面/冲突状态）。
+- 前端：`npm run build`（tsc + vite）通过；手工 E2E 验收清单见第 10 节。
+
+---
+
+## 9. 分阶段实施步骤（建议按此顺序自己写）
+
+**Phase 0：脚手架（0.5 天）**
+- 创建 `prototype/` 目录树、`.gitignore`（忽略 `data/*.db*`、`frontend/node_modules`、`__pycache__`、`.venv`）。
+- 写 `README.md`（环境、启动命令、demo 流程）；建立 Python 虚拟环境或直接使用 `D:\Software\Anaconda\conda\python.exe` 安装依赖。
+- 完成标志：`README` 中命令可复制执行，目录存在。
+
+**Phase 1：Python 核心纯函数（1-2 天）**
+- 按第 4 节实现 `textutil.py` → `models.py` → `rules.yaml` → `score.py` → `strategy.py` → `graph.py` → `retrieval.py`；同步写 pytest。
+- 完成标志：`python -m pytest tests/ -q` 全绿（不含 LLM）。
+
+**Phase 2：FastAPI 包装（0.5 天）**
+- `main.py` 暴露 4 个 POST + `/health`；`test_api.py` TestClient 覆盖。
+- 完成标志：`uvicorn app.main:app --port 8001` 启动，手动 curl `/health`、`/score` 正常。
+
+**Phase 3：Java 工程地基（1 天）**
+- `pom.xml`（Spring Boot 4.1.2 + Spring AI 2.0.1 + sqlite-jdbc），`application.yml`、`schema.sql`、启动类、`AppProperties`、异常处理。
+- 完成标志：`mvn test` 能编译通过并启动应用（可先写一个 contextLoads 测试）；`data/llm-wiki.db` 自动建表。
+
+**Phase 4：仓储 + PythonCoreClient + 基础 CRUD（1 天）**
+- 实现各 Repository、`PythonCoreClient`（RestClient 调 FastAPI，含超时与错误映射）、Source/Page/Conflict/Graph/Run 查询接口（Graph 先返回空图或调 /graph）。
+- 完成标志：MockMvc 或手工 curl 创建 source / 查列表正常；`GraphService` 调通 `/graph`。
+
+**Phase 5：LLM 接入与 Claim 提取/裁决（1 天）**
+- `LlmService` + `SpringAiLlmService`；`ClaimExtractionService`（JSON 解析校验、重试）；`ConflictJudge`（模糊候选裁决 prompt + 解析）。
+- 完成标志：配置真实 LLM 后可单独调用提取（可先由 run 流程前一步触发），单元测试用 stub。
+
+**Phase 6：Agent Harness + 工具 + 守卫 + 队列 + SSE（2 天，核心难点）**
+- 实现 `ConflictApplyService` → `PolicyGate` → `WriteGuard` → `PageService`（托管小节、frontmatter、links）→ `KnowledgeAgentTools` → `AgentHarnessService` → `IngestQueueService` → `RunEventService` + `/api/runs/{id}/events`。
+- 按第 6.7/6.8 节顺序测试守卫与 apply 逻辑（写单测优先于接 LLM）。
+- 完成标志：单测全绿；配置 LLM 后 `POST /api/sources` 能自动跑完一次 ingest，页面/声明/冲突/步骤记录齐全；SSE 能收到完整事件序列。
+
+**Phase 7：人工复核 + 图谱刷新（0.5 天）**
+- `POST /api/conflicts/{id}/resolve`；图谱缓存 version 失效；完成 `GraphView` 所需数据链路。
+- 完成标志：人工裁决后冲突状态/页面托管小节/图谱红边样式变化正确。
+
+**Phase 8：RAG 问答（0.5 天）**
+- `RagService`（wiki/raw 两种模式、冲突提示、引用）；`POST /api/chat`。
+- 完成标志：curl 提问返回 answer + citations + conflicts；争议页问题带冲突警告。
+
+**Phase 9：前端（2 天）**
+- 初始化 Vite React-TS，装 `cytoscape`；实现 `api.ts/types.ts` → App 布局 → GraphView + ConflictDrawer → SourcesView + TracePanel → ConflictsView → PagesView → ChatView。
+- 完成标志：`npm run build` 通过；浏览器中完成第 10 节全流程演示。
+
+**Phase 10：评测、演示数据与文档（1 天）**
+- 写 demo 文档、`cases.json`、`run_eval.py`，跑 `--core-only` 报告；补 README 的启动/演示/评测章节。
+- 完成标志：评测报告生成；答辩演示路径可复现。
+
+---
+
+## 10. 端到端验收清单
+1. 启动三服务（FastAPI :8001 → Java :8080 → 前端 :5173）。
+2. Sources 页上传 `01-product-spec-v1.md`（authority=2，日期 2026-01-01）→ TracePanel 显示工具步骤与 `page_written`；Graph 出现 `source -> page` 灰色派生边；Pages 出现知识页。
+3. 上传 `02-product-spec-v2-conflicts.md`（可设 authority=1 或更新日期以触发不同策略）→ Trace 出现 `conflict_detected`、`strategy_selected`、`conflict_applied`/`human_review_required`，其中至少一条 `human_pending`；Graph 出现红色冲突边（未决实线、已消解虚线）；点击红边打开抽屉可看到双方声明、来源、命中规则 ID 与理由。
+4. Conflicts 页对 `human_pending` 冲突人工裁决 → 状态变 `human_resolved`，页面托管小节更新，图谱红边样式变虚线/可筛选隐藏。
+5. Pages 页查看更新后的知识页：正文更新、争议小节表格、来源标注。
+6. 上传 `03-release-notes-complementary.md` → 验证 duplicate/complementary 不产生红边、页面合并。
+7. Chat 页提问冲突议题 → 回答并列呈现双方并附引用，顶部出现红色冲突提示；切换“仅原始文档”模式对比回答差异；RAG 响应中的 `conflicts` 非空。
+8. 刷新页面后 run steps 可从 `/api/runs/{id}` 恢复；重启 Java 后 queued 任务恢复。
+
+---
+
+## 11. 风险与应对
+- **Spring Boot 4.1 / Spring AI 2.0 API 差异**：以本地 m2 的 2.0.1 jar 为准（已确认 `ChatClient`、`@Tool` 存在）；先用最小 `ChatClient.prompt().system().user().tools(bean).call().content()` 验证工具调用，再扩展；若工具调用与真实供应商不兼容，可用 `chatWithTools` 之外加降级：工具由 harness 顺序驱动（LLM 输出 JSON 动作）作为备选方案。
+- **sqlite-jdbc 下载**：若 Maven 无法联网，改 H2（已缓存）并调整 `schema.sql`（`AUTOINCREMENT`→`IDENTITY`）；建议先尝试联网。
+- **Python 3.14 依赖兼容**：pydantic/httpx 已装；`pip install fastapi uvicorn pyyaml pytest` 已确认 pip 可联网（下载 fastapi 成功）。
+- **CJK 检索/相似度**：不引入 jieba，使用字符 bigram + 拉丁词；若效果不足后续替换为可选依赖。
+- **LLM 输出不稳定**：所有结构化输出（claims/judge）进行 JSON 解析 + 重试 + 校验；规则引擎与守卫全部确定性，不依赖 LLM 自觉；工具失败返回结构化 observation 让模型修复。
+- **SSE 经 Vite 代理**：Vite 默认代理支持长连接；如遇缓冲问题，前端直连 `http://localhost:8080`（配置 `VITE_API_BASE`）。
+
+---
+
+## 12. 与论文亮点的对应关系（写论文时直接映射）
+- **冲突类型体系 + Claim 建模**：第 3/4 节（可写成形式化定义 + 判定规则伪代码 + 类型表）。
+- **面向增量更新的冲突消解策略规则**：4.3 规则表（规则 ID、优先级、守卫条件、动作），`rules.yaml` 作为可执行规则库，可做消融实验（去掉守卫/去掉某规则）。
+- **接入 Agent harness 执行链路**：6.7-6.8 的 PolicyGate / WriteGuard / 工具链 / observation 修复闭环，强调“规则不靠提示词自觉而是执行链路上的硬约束”。
+- **知识图谱双层建模与红边可视化**：第 5 节端点规则 + 第 7.1 节样式与交互。
+- **后续 Agent/RAG 消费**：第 6.11 节冲突感知检索与回答约束；第 8 节实验对比“原始文档 RAG vs 冲突感知知识库 RAG”。
+
+需要我后续在你实现某一阶段时逐文件讲解或排查报错，直接说对应 Phase 即可。
