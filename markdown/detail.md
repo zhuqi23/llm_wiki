@@ -7,7 +7,7 @@
 
 ### 0.1 架构拓扑（Python 全后端）
 ```
-frontend (React + Vite + TS + Cytoscape.js, :5173)
+frontend (Vue 3 + Vite + TS + Cytoscape.js, :5173)
    │  HTTP / SSE，/api/** 由 Vite 代理到 :8000
    ▼
 backend-python (FastAPI + Pydantic + SQLite, :8000)
@@ -99,9 +99,9 @@ prototype/
       reports/                # 输出报告
   frontend/
     package.json vite.config.ts tsconfig.json index.html
-    src/main.tsx App.tsx api.ts types.ts styles.css
-        views/SourcesView.tsx GraphView.tsx PagesView.tsx ConflictsView.tsx ChatView.tsx
-        components/ConflictDrawer.tsx TracePanel.tsx Legend.tsx
+    src/main.ts App.vue api.ts types.ts styles.css
+        views/SourcesView.vue GraphView.vue PagesView.vue ConflictsView.vue ChatView.vue
+        components/ConflictDrawer.vue TracePanel.vue Legend.vue
   data/                       # 运行时目录（gitignore 数据库/上传/导出）
     uploads/                  # 上传的原始文件
     wiki/                     # 知识页 Markdown 导出（<slug>.md）
@@ -515,12 +515,13 @@ ID 统一用带前缀的 UUID 字符串（`src_`、`pg_`、`clm_`、`cnf_`、`ru
 ## 7. 前端实现计划
 
 ### 7.1 页面与交互
-- `App.tsx`：顶部导航标签 `Sources | Graph | Pages | Conflicts | Chat`，保留当前选中实体状态（如 `selectedConflictId` 供 Graph→Drawer、Conflicts→Page 跳转）。
+- `App.vue`：Vue 3 `<script setup lang="ts">` 单文件组件，顶部导航标签 `Sources | Graph | Pages | Conflicts | Chat`，保留当前选中实体状态（如 `selectedConflictId` 供 Graph→Drawer、Conflicts→Page 跳转）；首版不引入 vue-router/Pinia，状态放在 `App.vue` 的 `ref/reactive` 中，通过 props/emit 传递。
 - **SourcesView**：
   - 上传文件：`<input type="file" accept=".md,.txt,.pdf,.xlsx,.csv">` + 标题/authority 下拉（1 权威 / 2 一般 / 3 非正式）/effectiveDate → `FormData` 提交 `POST /api/sources/upload`（后端解析 PDF/表格等）；另保留“粘贴 Markdown/文本” tab，提交 `POST /api/sources`。
   - 列表显示 source 与关联 run 状态；点击 run 打开右侧 `TracePanel`，通过 `EventSource('/api/runs/{id}/events')` 实时追加步骤，重连时先用 `GET /api/runs/{id}` 加载历史 steps。
 - **GraphView**（核心）：
   - Cytoscape 容器 + `elements` 来自 `GET /api/graph`（转换 nodes/edges 为 Cytoscape data 结构）。
+  - Vue 集成：容器用 `ref` 绑定并在 `onMounted` 中初始化 `cytoscape()`；实例用 `shallowRef` 或普通变量保存（不要用 `ref` 深度代理 Cytoscape 对象）；`onBeforeUnmount` 中调 `cy.destroy()`；容器必须有明确高度（如 `calc(100vh - 100px)`，否则画布空白），尺寸变化时调 `cy.resize()`；刷新数据用 `cy.elements().remove()` + `cy.add(...)` 后重跑 layout。
   - 样式表（selectors）：
     - `node[kind="source"]`：矩形/菱形，蓝灰色 `#475569`，label 显示标题；
     - `node[kind="page"]`：圆形/圆角矩形，按 pageType 着色（entity `#6366f1`、concept `#0ea5e9`、topic `#10b981`、source_summary `#94a3b8`、index `#cbd5e1`）；
@@ -531,7 +532,7 @@ ID 统一用带前缀的 UUID 字符串（`src_`、`pg_`、`clm_`、`cnf_`、`ru
   - 工具栏/图例：只看冲突（隐藏非冲突边及相关孤立节点）、隐藏已消解冲突、按状态筛选；统计徽标（节点/边/未决冲突数）。
   - 事件：`cy.on('tap','edge[kind="conflict"]')` → 打开 `ConflictDrawer`（fetch `/api/conflicts/{id}` 获取 claim/来源/决策/时间线）；节点 tap → 切到 PagesView 并打开该页。
   - 自动刷新：操作后重新 fetch `/api/graph`；页面可见时每 3s 轻量比较 `GET /api/graph` 返回的 `version`（变化才重新布局）；或监听当前活跃 run 的 SSE `graph_updated` 事件。
-- **PagesView**：左侧页面列表（type 筛选）；右侧 Markdown 渲染（可用 `react-markdown`，或简单手写渲染；至少支持标题/列表/表格/段落）；顶部显示来源、claims 表格与关联冲突标签；托管小节高亮边框。
+- **PagesView**：左侧页面列表（type 筛选）；右侧 Markdown 渲染（可用 `markdown-it`，或简单手写渲染；至少支持标题/列表/表格/段落）；顶部显示来源、claims 表格与关联冲突标签；托管小节高亮边框。
 - **ConflictsView**：冲突表格（类型、严重度、状态、策略、双方值、时间）；筛选；点击展开详情（复用 `ConflictDrawer` 主体组件）；`human_pending`/`disputed` 行提供人工裁决按钮（选择 strategy + note → POST resolve）。
 - **ChatView**：输入问题、模式切换（知识页 RAG / 仅原始文档对照）；展示 answer、引用页面 chips、若 `conflicts` 非空显示红色冲突警告卡片（列出冲突类型/双方/状态/跳转链接）；保留会话列表（本地 state）。
 - `api.ts`：封装 `fetch`（可读 `VITE_API_BASE`，默认空表示走 Vite `/api` 代理到 8000）与类型定义；`types.ts` 与后端 JSON 字段严格一致（camelCase）；上传用 `FormData`，不要手写 `Content-Type`。
@@ -624,7 +625,7 @@ ID 统一用带前缀的 UUID 字符串（`src_`、`pg_`、`clm_`、`cnf_`、`ru
 - 完成标志：curl 提问返回 answer + citations + conflicts；争议页问题带冲突警告；raw/wiki 输出可区分。
 
 **Phase 9：前端（2 天）**
-- 初始化 Vite React-TS，装 `cytoscape`（可选 `react-markdown`）；Vite 代理 `/api` 到 `http://localhost:8000`；实现 `api.ts/types.ts` → App 布局 → GraphView + ConflictDrawer → SourcesView（上传/粘贴）+ TracePanel → ConflictsView → PagesView → ChatView。
+- 初始化 Vite + Vue 3 + TS（`npm create vue@latest` 或 `npm create vite@latest` 选 Vue + TypeScript），装 `cytoscape`（可选 `markdown-it`）；Vite 代理 `/api` 到 `http://localhost:8000`；实现 `api.ts/types.ts` → `App.vue` 布局 → `GraphView.vue` + `ConflictDrawer.vue` → `SourcesView.vue`（上传/粘贴）+ `TracePanel.vue` → `ConflictsView.vue` → `PagesView.vue` → `ChatView.vue`。
 - 完成标志：`npm run build` 通过；浏览器中完成第 10 节全流程演示。
 
 **Phase 10：评测、演示数据与文档（1 天）**

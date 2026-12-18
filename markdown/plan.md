@@ -6,7 +6,7 @@
 
 调用拓扑（Python 全后端）：
 ```
-frontend (React + Vite + TS + Cytoscape.js, :5173)
+frontend (Vue 3 + Vite + TS + Cytoscape.js, :5173)
    │ HTTP / SSE (/api/**，Vite 代理到 :8000)
    ▼
 backend-python (FastAPI + Pydantic + SQLite, :8000)
@@ -72,9 +72,9 @@ prototype/
       reports/
   frontend/
     package.json vite.config.ts tsconfig.json index.html
-    src/{main.tsx,App.tsx,api.ts,types.ts,styles.css}
-    src/views/{SourcesView,GraphView,PagesView,ConflictsView,ChatView}.tsx
-    src/components/{ConflictDrawer,TracePanel,Legend}.tsx
+    src/{main.ts,App.vue,api.ts,types.ts,styles.css}
+    src/views/{SourcesView,GraphView,PagesView,ConflictsView,ChatView}.vue
+    src/components/{ConflictDrawer,TracePanel,Legend}.vue
   data/                       # 运行时 SQLite、uploads/、wiki/ 导出、demo/
     demo/01-product-spec-v1.md
     demo/02-product-spec-v2-conflicts.md
@@ -187,7 +187,7 @@ prototype/
 6. AgentHarness + 工具 + PolicyGate/WriteGuard + ConflictApply + 队列 + SSE。
 7. 人工复核 + GraphService + 图谱缓存失效。
 8. RAG（wiki/raw 模式、冲突警告、引用）。
-9. 前端（Vite React-TS + Cytoscape + 五个视图）。
+9. 前端（Vite + Vue 3 + TS + Cytoscape + 五个视图）。
 10. 评测数据/脚本、演示文档、端到端验证与文档收尾。
 
 ## 11. 验证方式
