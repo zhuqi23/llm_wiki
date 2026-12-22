@@ -1,3 +1,22 @@
+# 版本
+- 前端
+```
+vue   3.5.48
+vite  8.4.5
+@vitejs/plugin-vue   6.1.2
+```
+
+# 运行
+- 前端：
+```
+cd E:\llm_wiki\frontend\vite-project
+npm.cmd run dev
+网址：http://localhost:5173/
+终止：ctrl + C
+```
+- 后端
+
+
 ### 主要工作
 我的主要工作是将原始文档转换成wiki，后续的查询是扩充的内容
 亮点是：提取了这些解决冲突的规则，并将其交给了harness，使其在增量更新时实现了冲突感知和自动消解，并在知识图上将冲突线标红
