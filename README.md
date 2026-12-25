@@ -7,14 +7,16 @@ vite  8.4.5
 ```
 
 # 运行
-- 前端：
-```
-cd E:\llm_wiki\frontend\vite-project
-npm.cmd run dev
-网址：http://localhost:5173/
-终止：ctrl + C
-```
-- 后端
+1. 前端：
+   -    ```
+      cd E:\llm_wiki\frontend\vite-project
+      npm.cmd run dev
+      ```
+   - 网址：http://localhost:5173/
+   - 终止：ctrl + C
+
+2. 后端
+
 
 
 ### 主要工作
@@ -285,3 +287,14 @@ prototype/data/
 7. 到 Chat 问一个有争议的问题，看到红色冲突提示和并列两方来源的回答。
 
 一句话：**最终成果是“浏览器里的本地 Web 应用（:5173 + :8000），带 Markdown 文件导出”，不是 exe，也不是文件夹监听程序。**
+
+
+# 接口文档
+```
+工具类 /utils
+   POST /upload 文件上传
+   上传 pdf/md。。。
+
+
+
+```

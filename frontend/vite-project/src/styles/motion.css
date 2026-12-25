@@ -1,0 +1,305 @@
+/* ==========================================================================
+   LLM Wiki · 动效系统规范（motion.css）
+   --------------------------------------------------------------------------
+   所有组件必须复用本文件的 token 与工具类，禁止在各组件内写死时长 / 缓动。
+
+   1. 缓动：ease-out 或 cubic-bezier(0.22, 1, 0.36, 1)，禁止 linear
+   2. 时长：微交互 150-250ms，页面级过渡 300-500ms
+   3. 进入：fade + translateY(8-16px)；退出：fade + scale(0.98)
+   4. 滚动进入：IntersectionObserver(threshold 0.15)，只触发一次；
+      同屏元素按 70ms 间隔 stagger，延迟由 --reveal-order 经 CSS 变量控制
+   5. 加载：骨架屏 shimmer 扫光 1.5s 循环，加载完成 fade 切换，避免布局跳动
+   6. 列表：TransitionGroup FLIP（.list-enter-* / .list-leave-* / .list-move）
+   7. 页面切换：View Transitions API，不支持时降级为 CSS 过渡
+   8. 性能：只对 transform / opacity 做动画，will-change 仅用于高频动画元素
+   9. 降级：prefers-reduced-motion 下关闭非必要动画
+   ========================================================================== */
+
+:root {
+  /* ---- 缓动（禁止 linear） ---- */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out-soft: ease-out;
+
+  /* ---- 时长 ---- */
+  --dur-micro-fast: 150ms;
+  --dur-micro: 180ms;
+  --dur-micro-slow: 250ms;
+  --dur-page: 360ms; /* 页面级过渡 300-500ms */
+  --dur-shimmer: 1.5s; /* 骨架屏扫光循环 */
+
+  /* ---- 位移 / 缩放 ---- */
+  --enter-y: 12px; /* 进入位移 8-16px */
+  --exit-scale: 0.98;
+
+  /* ---- 滚动 stagger ---- */
+  --reveal-stagger: 70ms; /* 同屏元素依次出现的间隔 60-80ms */
+  --reveal-order: 0; /* 由 v-reveal 指令在进入视口时写入 */
+
+  /* ---- 微交互 ---- */
+  --hover-lift: -2px;
+  --press-scale: 0.97;
+
+  /* ---- 骨架屏 ---- */
+  --skeleton-bg: #e9ecf2;
+  --skeleton-sheen: rgba(255, 255, 255, 0.78);
+}
+
+/* ==========================================================================
+   1. 滚动进入动画（配合 v-reveal 指令，见 composables/useReveal.js）
+   ========================================================================== */
+.reveal {
+  opacity: 0;
+  transform: translateY(var(--enter-y));
+  transition:
+    opacity var(--dur-page) var(--ease-out),
+    transform var(--dur-page) var(--ease-out);
+  transition-delay: calc(var(--reveal-order, 0) * var(--reveal-stagger));
+}
+
+.reveal:not(.is-revealed) {
+  will-change: transform, opacity;
+}
+
+.reveal.is-revealed {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* ==========================================================================
+   2. 悬停 / 点击微交互
+   ========================================================================== */
+.pressable {
+  cursor: pointer;
+  transition:
+    transform var(--dur-micro) var(--ease-out),
+    box-shadow var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out);
+}
+
+.pressable:hover:not(:disabled) {
+  transform: translateY(var(--hover-lift));
+}
+
+.pressable:active:not(:disabled) {
+  transform: scale(var(--press-scale));
+}
+
+.pressable:disabled {
+  cursor: not-allowed;
+}
+
+/* 卡片 / 列表项：悬停上浮 + 阴影加深，active 按压反馈 */
+.lift {
+  cursor: pointer;
+  transition:
+    transform var(--dur-micro) var(--ease-out),
+    box-shadow var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out);
+}
+
+.lift:hover {
+  transform: translateY(var(--hover-lift));
+  box-shadow: var(--shadow-hover);
+}
+
+.lift:hover:not(.no-will-change) {
+  will-change: transform;
+}
+
+.lift:active {
+  transform: scale(var(--press-scale));
+}
+
+/* ==========================================================================
+   3. 加载与骨架屏
+   ========================================================================== */
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background: var(--skeleton-bg);
+}
+
+.skeleton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 20%,
+    var(--skeleton-sheen) 50%,
+    transparent 80%
+  );
+  transform: translateX(-100%);
+  animation: skeleton-shimmer var(--dur-shimmer) var(--ease-out) infinite;
+  will-change: transform;
+}
+
+@keyframes skeleton-shimmer {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/* 骨架屏 ↔ 真实内容 fade 切换（避免布局跳动） */
+.fade-swap-enter-active {
+  transition:
+    opacity var(--dur-micro-slow) var(--ease-out),
+    transform var(--dur-micro-slow) var(--ease-out);
+}
+
+.fade-swap-leave-active {
+  transition:
+    opacity var(--dur-micro) var(--ease-out),
+    transform var(--dur-micro) var(--ease-out);
+}
+
+.fade-swap-enter-from {
+  opacity: 0;
+  transform: translateY(8px);
+}
+
+.fade-swap-leave-to {
+  opacity: 0;
+  transform: scale(var(--exit-scale));
+}
+
+/* 状态点脉冲（运行中 / 排队中） */
+.status-dot.is-pulsing::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: currentColor;
+  animation: dot-ping 1.6s var(--ease-out) infinite;
+}
+
+@keyframes dot-ping {
+  from {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  to {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+
+/* ==========================================================================
+   4. 列表与数据变化（Vue <TransitionGroup name="list"> 的 FLIP）
+      新增：fade + scale 进入；删除：fade + 高度收起后再移除 DOM；
+      移动 / 排序：transform 平滑过渡
+   ========================================================================== */
+.list-enter-active {
+  transition:
+    opacity var(--dur-micro-slow) var(--ease-out),
+    transform var(--dur-micro-slow) var(--ease-out);
+}
+
+.list-leave-active {
+  overflow: hidden;
+  pointer-events: none;
+  transition:
+    opacity var(--dur-micro) var(--ease-out),
+    transform var(--dur-micro) var(--ease-out),
+    max-height var(--dur-micro-slow) var(--ease-out),
+    margin-bottom var(--dur-micro-slow) var(--ease-out),
+    padding-top var(--dur-micro-slow) var(--ease-out),
+    padding-bottom var(--dur-micro-slow) var(--ease-out);
+}
+
+.list-move {
+  transition: transform var(--dur-page) var(--ease-out);
+}
+
+.list-enter-from {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+.list-leave-to {
+  opacity: 0;
+  transform: scale(var(--exit-scale));
+  max-height: 0 !important;
+  margin-bottom: 0 !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+}
+
+/* ==========================================================================
+   5. 页面 / 路由切换：View Transitions API（仅在支持时生效）
+      旧页面 fade + scale(0.98) 退出，新页面 fade + translateY(12px) 进入；
+      侧边栏不参与过渡（保持静止）。
+   ========================================================================== */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+}
+
+::view-transition-old(view-stage) {
+  animation: vt-page-out var(--dur-micro-slow) var(--ease-out) both;
+}
+
+::view-transition-new(view-stage) {
+  animation: vt-page-in var(--dur-page) var(--ease-out) both;
+}
+
+@keyframes vt-page-out {
+  to {
+    opacity: 0;
+    transform: scale(var(--exit-scale));
+  }
+}
+
+@keyframes vt-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--enter-y));
+  }
+}
+
+/* ==========================================================================
+   6. 降级：尊重 prefers-reduced-motion，关闭非必要动画
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .reveal {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  .pressable:hover,
+  .pressable:active,
+  .lift:hover,
+  .lift:active {
+    transform: none !important;
+  }
+
+  .skeleton::after {
+    animation: none !important;
+  }
+
+  .status-dot.is-pulsing::after {
+    display: none;
+  }
+
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
